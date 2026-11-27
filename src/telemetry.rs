@@ -19,6 +19,8 @@ pub struct Telemetry {
     ai_until_ms: AtomicU64,
     frames_up: AtomicU64,
     usage_secs: AtomicU32,
+    uplink_drops: AtomicU64,
+    downlink_drops: AtomicU64,
 
     down_wave: Mutex<VecDeque<f32>>,
 }
@@ -33,6 +35,8 @@ impl Telemetry {
             ai_until_ms: AtomicU64::new(0),
             frames_up: AtomicU64::new(0),
             usage_secs: AtomicU32::new(0),
+            uplink_drops: AtomicU64::new(0),
+            downlink_drops: AtomicU64::new(0),
 
             down_wave: Mutex::new(VecDeque::with_capacity(WAVE_LEN)),
         }
@@ -86,6 +90,25 @@ impl Telemetry {
 
     pub fn frames_up(&self) -> u64 {
         self.frames_up.load(Ordering::Relaxed)
+    }
+
+    /// 记录一次上行因队列满丢弃。
+    pub fn note_uplink_drop(&self) {
+        self.uplink_drops.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// 记录下行因播放缓冲满被丢弃的采样点数。
+    pub fn note_downlink_drop(&self, samples: usize) {
+        self.downlink_drops
+            .fetch_add(samples as u64, Ordering::Relaxed);
+    }
+
+    pub fn uplink_drops(&self) -> u64 {
+        self.uplink_drops.load(Ordering::Relaxed)
+    }
+
+    pub fn downlink_drops(&self) -> u64 {
+        self.downlink_drops.load(Ordering::Relaxed)
     }
 
     pub fn set_usage(&self, seconds: f64) {

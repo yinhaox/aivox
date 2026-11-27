@@ -50,11 +50,14 @@ pub fn level_meter(ui: &mut egui::Ui, title: &str, peak: f32, color: Color32, wi
             filled.set_width((rect.width() * ratio).max(2.0));
             painter.rect_filled(filled, 4.0, color);
         }
-        ui.label(
-            RichText::new(format!("{db:.0}"))
-                .size(11.0)
-                .monospace()
-                .color(theme::TEXT_DIM),
+        ui.add_sized(
+            [46.0, 16.0],
+            egui::Label::new(
+                RichText::new(format!("{db:.0} dB"))
+                    .size(11.0)
+                    .monospace()
+                    .color(theme::TEXT_DIM),
+            ),
         );
     });
 }

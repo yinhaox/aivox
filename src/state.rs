@@ -28,19 +28,49 @@ impl UiState {
             .ok()
             .and_then(|raw| serde_json::from_str(&raw).ok())
             .unwrap_or_default();
-        state.window_size[0] = state.window_size[0].clamp(1024.0, 8192.0);
-        state.window_size[1] = state.window_size[1].clamp(640.0, 8192.0);
+        state.sanitize();
         state
+    }
+
+    /// 修正损坏或越界的窗口尺寸。
+    fn sanitize(&mut self) {
+        let defaults = Self::default();
+        if !self.window_size.iter().all(|value| value.is_finite()) {
+            self.window_size = defaults.window_size;
+        }
+        self.window_size[0] = self.window_size[0].clamp(1024.0, 8192.0);
+        self.window_size[1] = self.window_size[1].clamp(640.0, 8192.0);
     }
 
     /// 写回界面状态。
     pub fn save(&self) {
-        let dir = config::data_dir();
-        if fs::create_dir_all(&dir).is_err() {
-            return;
-        }
         if let Ok(raw) = serde_json::to_string_pretty(self) {
-            let _ = fs::write(config::state_path(), raw);
+            let _ = config::write_atomic(&config::state_path(), raw.as_bytes());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn non_finite_size_falls_back_to_default() {
+        let mut state = UiState {
+            window_size: [f32::NAN, 0.0],
+            logs_open: true,
+        };
+        state.sanitize();
+        assert_eq!(state.window_size, UiState::default().window_size);
+    }
+
+    #[test]
+    fn small_and_large_sizes_are_clamped() {
+        let mut state = UiState {
+            window_size: [10.0, 99_999.0],
+            ..UiState::default()
+        };
+        state.sanitize();
+        assert_eq!(state.window_size, [1024.0, 8192.0]);
     }
 }

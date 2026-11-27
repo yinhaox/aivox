@@ -26,7 +26,7 @@
 3. 打开 `aivox.exe`，填写 API Key。
 4. **输入** 选虚拟线 A，**输出** 选虚拟线 B，点右上角「开始对话」。
 
-不知道选哪个设备时，「输入」和「输出」都可以留空，表示跟随 Windows 默认设备。
+不知道选哪个设备时，输入和输出都可以留空：输入跟随 Windows 默认播放设备做回环采集，输出跟随 Windows 默认播放设备。
 
 ## 设备怎么选
 
@@ -51,7 +51,7 @@ API Key 以明文保存在本机用户目录，不会随仓库分发，也不会
 
 ## 构建
 
-环境：Rust 1.85 及以上（edition 2024）、Windows 10/11、MSVC 工具链。
+环境：Rust 1.95 及以上（eframe/egui 0.37 要求 1.95）、Windows 10/11、MSVC 工具链。
 
 ```powershell
 cargo build --release

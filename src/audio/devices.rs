@@ -14,9 +14,47 @@ pub struct DeviceInfo {
     pub is_render: bool,
 }
 
-/// 在当前线程初始化 COM。
-pub fn com_init() {
-    let _ = wasapi::initialize_mta();
+thread_local! {
+    /// 每个线程只初始化一次 COM，重复调用不再累加引用计数。
+    static COM_READY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// 在当前线程初始化 COM，返回该线程的 COM 是否可用。
+pub fn com_init() -> bool {
+    COM_READY.with(|ready| {
+        if ready.get() {
+            return true;
+        }
+        let ok = wasapi::initialize_mta().is_ok();
+        ready.set(ok);
+        ok
+    })
+}
+
+/// 线程内 COM 生命周期：析构时释放初始化引用。
+pub struct ComGuard {
+    active: bool,
+}
+
+impl ComGuard {
+    pub fn new() -> Self {
+        Self { active: com_init() }
+    }
+}
+
+impl Default for ComGuard {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        if self.active {
+            COM_READY.with(|ready| ready.set(false));
+            wasapi::deinitialize();
+        }
+    }
 }
 
 /// 枚举活动端点，播放设备在前。
@@ -57,6 +95,7 @@ pub fn list_async() -> Receiver<Result<Vec<DeviceInfo>>> {
     std::thread::Builder::new()
         .name("devices".into())
         .spawn(move || {
+            let _com = ComGuard::new();
             let _ = sender.send(list());
         })
         .ok();

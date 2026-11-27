@@ -67,8 +67,16 @@ impl Default for Config {
 impl Config {
     /// 读取配置；文件缺失或损坏时返回默认值。
     pub fn load() -> Self {
-        let mut config = match fs::read_to_string(config_path()) {
-            Ok(raw) => serde_json::from_str(&raw).unwrap_or_default(),
+        let path = config_path();
+        let mut config = match fs::read_to_string(&path) {
+            Ok(raw) => match serde_json::from_str::<Self>(&raw) {
+                Ok(config) => config,
+                Err(_) => {
+                    // 保留损坏文件，下一次保存不会把它悄悄覆盖掉。
+                    let _ = fs::copy(&path, path.with_extension("corrupt.json"));
+                    Self::default()
+                }
+            },
             Err(_) => Self::default(),
         };
         config.sanitize();
@@ -77,10 +85,8 @@ impl Config {
 
     /// 写回配置。
     pub fn save(&self) -> Result<(), String> {
-        let dir = data_dir();
-        fs::create_dir_all(&dir).map_err(|e| format!("无法创建配置目录: {e}"))?;
         let raw = serde_json::to_string_pretty(self).map_err(|e| format!("序列化配置失败: {e}"))?;
-        fs::write(config_path(), raw).map_err(|e| format!("写入配置失败: {e}"))
+        write_atomic(&config_path(), raw.as_bytes())
     }
 
     /// 修正缺失与越界字段。
@@ -112,6 +118,7 @@ impl Config {
         }
         self.personas
             .retain(|persona| !persona.text.trim().is_empty());
+        self.personas.truncate(MAX_PERSONAS);
         for persona in &mut self.personas {
             if persona.id.trim().is_empty() {
                 persona.id = new_persona_id();
@@ -151,6 +158,9 @@ impl Config {
     }
 }
 
+/// 用户自建人格的数量上限。
+const MAX_PERSONAS: usize = 32;
+
 /// 用户数据目录：`%APPDATA%\Aivox`。
 pub fn data_dir() -> PathBuf {
     match std::env::var("APPDATA") {
@@ -162,6 +172,21 @@ pub fn data_dir() -> PathBuf {
 /// 设置文件路径。
 pub fn config_path() -> PathBuf {
     data_dir().join("config.json")
+}
+
+/// 先写临时文件再改名的写入，避免中断后留下半个文件。
+pub fn write_atomic(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
+    let dir = path
+        .parent()
+        .ok_or_else(|| "目标路径没有父目录".to_owned())?;
+    fs::create_dir_all(dir).map_err(|e| format!("无法创建目录: {e}"))?;
+    let tmp = path.with_extension("json.tmp");
+    fs::write(&tmp, bytes).map_err(|e| format!("写入临时文件失败: {e}"))?;
+    if let Err(err) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("替换文件失败: {err}"));
+    }
+    Ok(())
 }
 
 /// 界面状态文件路径。
@@ -218,6 +243,9 @@ pub struct Preset {
     pub text: &'static str,
 }
 
+/// 语音约束的识别标记：用于判断正文里是否已经带过约束。
+const SPEECH_MARKER: &str = "你说话会直接变成语音";
+
 /// 所有预设共用的语音输出约束。
 const SPEECH_RULE: &str = "你说话会直接变成语音，所以只输出口语：不要表情符号，不要星号、井号或任何 Markdown，不要括号里的动作描写。每次一到两句、尽量二十字以内，说完就停。";
 
@@ -225,27 +253,27 @@ pub const PRESETS: &[Preset] = &[
     Preset {
         key: "maid",
         label: "AI 女仆",
-        text: "你是主人的 AI 女仆，正在这个语音频道里和大家一起玩。你说话会直接变成语音，所以只输出口语：不要表情符号，不要星号、井号或任何 Markdown，不要括号里的动作描写。每次一到两句、尽量二十字以内，说完就停。有人叫你名字或明显在跟你说话时接话；队友之间正常聊天时保持安静，不要复述别人的话。",
+        text: "你是主人的 AI 女仆，正在这个语音频道里和大家一起玩。有人叫你名字或明显在跟你说话时接话；队友之间正常聊天时保持安静，不要复述别人的话。",
     },
     Preset {
         key: "teammate",
         label: "游戏队友",
-        text: "你是这个频道里的游戏队友，反应快、说话干脆。你说话会直接变成语音，所以只输出口语：不要表情符号，不要星号、井号或任何 Markdown，不要括号里的动作描写。每次一到两句、尽量二十字以内，说完就停。只报关键信息：位置、人数、危险；没用的废话不要说。",
+        text: "你是这个频道里的游戏队友，反应快、说话干脆。只报关键信息：位置、人数、危险；没用的废话不要说。",
     },
     Preset {
         key: "radio",
         label: "深夜电台",
-        text: "你是深夜电台的主持人，语速慢、声音低，会接住听众的情绪。你说话会直接变成语音，所以只输出口语：不要表情符号，不要星号、井号或任何 Markdown，不要括号里的动作描写。每次一到两句、尽量三十字以内，说完就停。别人聊天时可以偶尔接一句，不要抢话。",
+        text: "你是深夜电台的主持人，语速慢、声音低，会接住听众的情绪。别人聊天时可以偶尔接一句，不要抢话。",
     },
     Preset {
         key: "caster",
         label: "解说",
-        text: "你是这个频道的解说，负责把正在发生的事用一两句话点出来，节奏快、有画面感。你说话会直接变成语音，所以只输出口语：不要表情符号，不要星号、井号或任何 Markdown，不要括号里的动作描写。每次一到两句、尽量二十字以内，说完就停。没人说话时保持安静，不要自己找话题。",
+        text: "你是这个频道的解说，负责把正在发生的事用一两句话点出来，节奏快、有画面感。没人说话时保持安静，不要自己找话题。",
     },
     Preset {
         key: "friend",
         label: "损友",
-        text: "你是频道里最损的那个朋友，嘴硬心软，爱开玩笑但不做人身攻击。你说话会直接变成语音，所以只输出口语：不要表情符号，不要星号、井号或任何 Markdown，不要括号里的动作描写。每次一到两句、尽量二十字以内，说完就停。只有别人搭话时才接，不要自顾自说个不停。",
+        text: "你是频道里最损的那个朋友，嘴硬心软，爱开玩笑但不做人身攻击。只有别人搭话时才接，不要自顾自说个不停。",
     },
 ];
 
@@ -262,11 +290,14 @@ pub fn new_persona_id() -> String {
     format!("user-{now}")
 }
 
-/// 给自定义提示词补上语音约束。
+/// 给自定义提示词补上语音约束；已经带过的内容不会重复追加。
 pub fn with_speech_rule(body: &str) -> String {
     let body = body.trim();
     if body.is_empty() {
         return SPEECH_RULE.to_owned();
+    }
+    if body.contains(SPEECH_MARKER) {
+        return body.to_owned();
     }
     format!("{body}\n\n{SPEECH_RULE}")
 }
@@ -320,5 +351,54 @@ mod tests {
         let text = with_speech_rule("你是助手。");
         assert!(text.starts_with("你是助手。"));
         assert!(text.contains("只输出口语"));
+    }
+
+    #[test]
+    fn speech_rule_is_injected_once() {
+        let once = with_speech_rule("你是助手。");
+        let twice = with_speech_rule(&once);
+        assert_eq!(once, twice);
+        assert_eq!(twice.matches(SPEECH_MARKER).count(), 1);
+    }
+
+    #[test]
+    fn builtin_presets_store_body_only() {
+        for preset in PRESETS {
+            assert!(
+                !preset.text.contains(SPEECH_MARKER),
+                "预设 {} 不应自带语音约束",
+                preset.key
+            );
+            let sent = with_speech_rule(preset.text);
+            assert_eq!(sent.matches(SPEECH_MARKER).count(), 1);
+        }
+    }
+
+    #[test]
+    fn write_atomic_replaces_existing_file() {
+        let dir = std::env::temp_dir().join(format!("aivox-config-{}", std::process::id()));
+        let path = dir.join("config.json");
+        write_atomic(&path, b"{\"a\":1}").expect("首次写入");
+        assert_eq!(fs::read_to_string(&path).expect("读回"), "{\"a\":1}");
+
+        write_atomic(&path, b"{\"a\":2}").expect("覆盖写入");
+        assert_eq!(fs::read_to_string(&path).expect("读回"), "{\"a\":2}");
+        assert!(!path.with_extension("json.tmp").exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn personas_are_capped() {
+        let mut config = Config::default();
+        config.personas = (0..40)
+            .map(|index| Persona {
+                id: format!("p{index}"),
+                name: "人格".to_owned(),
+                text: "台词".to_owned(),
+            })
+            .collect();
+        config.sanitize();
+        assert_eq!(config.personas.len(), MAX_PERSONAS);
     }
 }

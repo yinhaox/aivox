@@ -13,13 +13,13 @@ use crate::engine::{Engine, Phase};
 use crate::state::UiState;
 use crate::ui::{chat, theme, widgets};
 use crate::voices;
+use wasapi::Direction;
 
 /// 后台任务结果。
 enum Task {
-    Loopback(Report),
+    SelfCheck { report: Report, loopback: bool },
     Tone(Result<(), String>),
 }
-
 /// 临时提示。
 struct Alert {
     text: String,
@@ -41,6 +41,9 @@ pub struct App {
     running_config: Option<Config>,
     devices: Vec<DeviceInfo>,
     devices_rx: Option<Receiver<anyhow::Result<Vec<DeviceInfo>>>>,
+    /// 系统默认录音设备的名字，用于输入下拉里的「系统默认录音设备」。
+    default_mic: Option<String>,
+    default_mic_rx: Option<Receiver<anyhow::Result<String>>>,
     task_rx: Option<Receiver<Task>>,
     task_label: Option<&'static str>,
     voice_picker: bool,
@@ -49,8 +52,11 @@ pub struct App {
     show_key: bool,
     alert: Option<Alert>,
     persona_dialog: Option<PersonaDialog>,
+    persona_delete: Option<String>,
     saved_snapshot: String,
     save_at: Option<Instant>,
+    /// 上次配置损坏被重置时，在侧栏顶部提示一次。
+    config_reset: bool,
     up_level: f32,
     down_level: f32,
     silent_since: Option<Instant>,
@@ -63,6 +69,7 @@ impl App {
         theme::apply(&cc.egui_ctx);
         let config = Config::load();
         let state = UiState::load();
+        let config_reset = config::data_dir().join("config.corrupt.json").is_file();
         let saved_snapshot = serde_json::to_string(&config).unwrap_or_default();
         let mut app = Self {
             config,
@@ -71,6 +78,8 @@ impl App {
             running_config: None,
             devices: Vec::new(),
             devices_rx: None,
+            default_mic: None,
+            default_mic_rx: None,
             task_rx: None,
             task_label: None,
             voice_picker: false,
@@ -79,14 +88,17 @@ impl App {
             show_key: false,
             alert: None,
             persona_dialog: None,
+            persona_delete: None,
             saved_snapshot,
             save_at: None,
+            config_reset,
             up_level: 0.0,
             down_level: 0.0,
             silent_since: None,
             silence_warned: false,
         };
         app.refresh_devices();
+        app.load_default_mic();
         #[cfg(debug_assertions)]
         if std::env::args().any(|arg| arg == "--autostart") {
             app.start_engine();
@@ -98,6 +110,17 @@ impl App {
         self.devices_rx = Some(devices::list_async());
     }
 
+    /// 后台读取系统默认录音设备的名字，供输入下拉使用。
+    fn load_default_mic(&mut self) {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let result = devices::open_default(Direction::Capture)
+                .and_then(|device| device.get_friendlyname().map_err(Into::into));
+            let _ = sender.send(result);
+        });
+        self.default_mic_rx = Some(receiver);
+    }
+
     /// 已选设备是否仍在当前设备列表里。
     fn device_available(&self, name: &str) -> bool {
         self.devices
@@ -105,15 +128,19 @@ impl App {
             .any(|device| device.is_render && device.name.eq_ignore_ascii_case(name))
     }
 
-    /// 输入源是不是播放设备（回环）；空表示跟随系统默认播放设备。
-    fn device_is_render(&self, name: &str) -> bool {
+    /// 输入源方向：`Some(true)` 播放设备回环，`Some(false)` 录音设备，
+    /// `None` 表示设备列表未就绪或名字不在列表里，此时不断言方向。
+    fn capture_direction(&self, name: &str) -> Option<bool> {
         if name.trim().is_empty() {
-            return true;
+            return Some(true); // 空 = 系统默认播放设备回环
+        }
+        if self.devices.is_empty() {
+            return None;
         }
         self.devices
             .iter()
-            .find(|device| device.name.eq_ignore_ascii_case(name))
-            .is_none_or(|device| device.is_render)
+            .find(|device| device.name.eq_ignore_ascii_case(name.trim()))
+            .map(|device| device.is_render)
     }
 
     /// 设备名是否出现在任一类端点列表里。
@@ -160,10 +187,12 @@ impl App {
     }
 
     fn notify(&mut self, text: impl Into<String>, color: Color32) {
+        // 错误信息停留久一点，留出看清下一步的时间。
+        let seconds = if color == theme::RED { 8 } else { 4 };
         self.alert = Some(Alert {
             text: text.into(),
             color,
-            until: Instant::now() + Duration::from_secs(4),
+            until: Instant::now() + Duration::from_secs(seconds),
         });
     }
 
@@ -200,19 +229,26 @@ impl App {
         self.start_engine();
     }
 
-    fn run_loopback(&mut self) {
+    pub fn run_selfcheck(&mut self) {
         if self.task_rx.is_some() {
             return;
         }
         let device = self.config.capture.clone();
-        let loopback = self.device_is_render(&device);
+        let Some(loopback) = self.capture_direction(&device) else {
+            self.notify(
+                "设备列表还没就绪，稍等一拍再点「设备自检」，或先点「刷新」。",
+                theme::AMBER,
+            );
+            return;
+        };
         let (sender, receiver) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let _ = sender.send(Task::Loopback(selftest::check(&device, loopback)));
+            let report = selftest::check(&device, loopback);
+            let _ = sender.send(Task::SelfCheck { report, loopback });
         });
         self.task_rx = Some(receiver);
         self.task_label = Some(if loopback {
-            "正在进行环路自检"
+            "正在做设备自检"
         } else {
             "正在检测输入电平"
         });
@@ -249,28 +285,96 @@ impl App {
             }
         }
 
+        if let Some(receiver) = self.default_mic_rx.as_ref() {
+            match receiver.try_recv() {
+                Ok(Ok(name)) => {
+                    self.default_mic = Some(name);
+                    self.default_mic_rx = None;
+                }
+                Ok(Err(_)) | Err(TryRecvError::Disconnected) => self.default_mic_rx = None,
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+
         if let Some(receiver) = self.task_rx.as_ref()
             && let Ok(task) = receiver.try_recv()
         {
             self.task_rx = None;
             self.task_label = None;
             match task {
-                Task::Loopback(report) => {
-                    let color = if report.ok {
-                        theme::GREEN
+                Task::SelfCheck { report, loopback } => {
+                    let (text, color) = if loopback {
+                        if report.ok {
+                            (
+                                format!(
+                                    "设备自检通过（峰值 {:.1} dBFS），可以点「开始对话」了。",
+                                    report.peak_db
+                                ),
+                                theme::GREEN,
+                            )
+                        } else {
+                            (
+                                format!(
+                                    "设备自检未通过（峰值 {:.1} dBFS）：{}。确认输入选的是正在出声的那条线，并检查它没有被静音。",
+                                    report.peak_db, report.detail
+                                ),
+                                theme::AMBER,
+                            )
+                        }
+                    } else if report.ok {
+                        (
+                            format!(
+                                "输入电平正常（峰值 {:.1} dBFS），麦克风正在收音。",
+                                report.peak_db
+                            ),
+                            theme::GREEN,
+                        )
                     } else {
-                        theme::AMBER
+                        (
+                            format!(
+                                "输入电平偏低（峰值 {:.1} dBFS）：{}。检查麦克风是否静音或选错了设备。",
+                                report.peak_db, report.detail
+                            ),
+                            theme::AMBER,
+                        )
                     };
-                    self.notify(
-                        format!("环路自检 {:.1} dBFS：{}", report.peak_db, report.detail),
-                        color,
-                    );
+                    self.notify(text, color);
                 }
                 Task::Tone(Ok(())) => {
-                    self.notify("测试音已送出，去频道里听一下", theme::GREEN);
+                    self.notify(
+                        "测试音已送到输出设备。听到说明输出正常，听不到就检查输出是否选对了虚拟声卡。",
+                        theme::GREEN,
+                    );
                 }
-                Task::Tone(Err(message)) => self.notify(message, theme::RED),
+                Task::Tone(Err(message)) => {
+                    self.notify(format!("{message}。检查输出设备后可以重试。"), theme::RED);
+                }
             }
+        }
+
+        // 引擎异常或服务端结束会话时自动收尾，避免设备和会话被占着继续计费。
+        let mut auto_stop: Option<(bool, String)> = None;
+        if let Some(engine) = &self.engine {
+            match engine.phase() {
+                Phase::Failed(reason) => auto_stop = Some((true, reason)),
+                Phase::Idle => auto_stop = Some((false, String::new())),
+                _ => {}
+            }
+        }
+        if let Some((failed, reason)) = auto_stop {
+            let (text, color) = if failed {
+                (
+                    format!("会话异常已自动停止：{reason}。检查输入输出设备后可以重新开始。"),
+                    theme::RED,
+                )
+            } else {
+                (
+                    "服务端已结束会话，已自动停止。需要继续时再点「开始对话」。".to_owned(),
+                    theme::AMBER,
+                )
+            };
+            self.stop_engine();
+            self.notify(text, color);
         }
 
         if let Some(engine) = &self.engine {
@@ -381,11 +485,15 @@ impl App {
                             RichText::new(format_duration(elapsed))
                                 .size(14.0)
                                 .monospace(),
-                        );
+                        )
+                        .on_hover_text("本次会话已运行时长");
                         ui.label(
-                            RichText::new(format!("≈ ¥{:.2}", config::cost_yuan(billed)))
+                            RichText::new(format!("计费 ≈ ¥{:.2}", config::cost_yuan(billed)))
                                 .size(11.0)
                                 .color(theme::TEXT_DIM),
+                        )
+                        .on_hover_text(
+                            "按服务端上报的计费秒数估算：0.00333 元/秒，不足 3 秒按 3 秒",
                         );
                     });
                     ui.add_space(16.0);
@@ -432,13 +540,17 @@ impl App {
                     };
                     ui.label(
                         RichText::new(format!(
-                            "上行 {} 帧 · 缓冲 {} ms · {}",
+                            "已发送 {} 帧 · 丢帧 {} · 播放缓冲 {} ms · {}",
                             telemetry.frames_up(),
+                            telemetry.uplink_drops(),
                             telemetry.buffered_ms(),
                             state
                         ))
                         .size(11.5)
                         .color(theme::TEXT_DIM),
+                    )
+                    .on_hover_text(
+                        "已发送：发给模型的音频帧数；丢帧：缓冲不足时被丢弃的帧；播放缓冲：待播出的 AI 语音时长",
                     );
                 }
                 if let Some(alert) = &self.alert {
@@ -451,10 +563,33 @@ impl App {
 
     fn sidebar(&mut self, ui: &mut egui::Ui) {
         egui::ScrollArea::vertical()
+            .id_salt("settings_scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
+                if self.config_reset {
+                    widgets::notice(
+                        ui,
+                        "上次的配置文件损坏，已重置为默认值；原文件备份为 config.corrupt.json。",
+                        theme::AMBER,
+                    );
+                    ui.horizontal(|ui| {
+                        if ui.button("知道了").clicked() {
+                            self.config_reset = false;
+                        }
+                        if ui.button("打开数据目录").clicked() {
+                            let dir = config::data_dir();
+                            let _ = std::fs::create_dir_all(&dir);
+                            let _ = std::process::Command::new("explorer").arg(dir).spawn();
+                        }
+                    });
+                    ui.add_space(10.0);
+                }
                 if self.config.api_key.trim().is_empty() {
-                    widgets::notice(ui, "首次使用：先在下方填写 API Key。", theme::AMBER);
+                    widgets::notice(
+                        ui,
+                        "首次使用：填写下方 API Key，再点右上角「开始对话」。",
+                        theme::AMBER,
+                    );
                     ui.add_space(10.0);
                 }
                 self.connection_card(ui);
@@ -491,6 +626,7 @@ impl App {
             theme::section(ui, "连接");
             egui::ComboBox::from_id_salt("model")
                 .width(ui.available_width() - 8.0)
+                .wrap_mode(egui::TextWrapMode::Truncate)
                 .selected_text(model_label(&self.config.model))
                 .show_ui(ui, |ui| {
                     for info in MODELS {
@@ -520,8 +656,22 @@ impl App {
             ui.horizontal(|ui| {
                 ui.label(RichText::new("音色").size(12.0).color(theme::TEXT_DIM));
                 let button = egui::Button::new(RichText::new(voice_text).size(12.5))
+                    .truncate()
                     .min_size(egui::vec2(ui.available_width() - 4.0, 28.0));
-                if ui.add_enabled(!duplex, button).clicked() {
+                let hover = if self.config.voice.is_empty() {
+                    "使用服务端默认音色".to_owned()
+                } else {
+                    format!(
+                        "{}（{}）",
+                        voices::label_of(&self.config.voice),
+                        self.config.voice
+                    )
+                };
+                if ui
+                    .add_enabled(!duplex, button)
+                    .on_hover_text(hover)
+                    .clicked()
+                {
                     self.voice_picker = true;
                 }
             });
@@ -546,15 +696,15 @@ impl App {
             }
 
             ui.add_space(2.0);
-            ui.checkbox(&mut self.config.gate, "AI 说话时暂停上行");
+            ui.checkbox(&mut self.config.gate, "AI 说话时暂停输入");
             if self.config.gate {
                 ui.add(
                     egui::Slider::new(&mut self.config.gate_tail_ms, 0..=1_000)
-                        .text("尾部")
+                        .text("恢复延迟")
                         .suffix(" ms"),
                 );
                 ui.label(
-                    RichText::new("单张声卡时用来防止模型听到自己；双线隔离可以关掉。")
+                    RichText::new("同一张声卡时防止模型听到自己；输入输出各用一条虚拟线可以关掉。")
                         .size(11.5)
                         .color(theme::TEXT_DIM),
                 );
@@ -564,7 +714,8 @@ impl App {
 
     fn device_card(&mut self, ui: &mut egui::Ui) {
         let busy = self.task_rx.is_some();
-        let loopback = self.device_is_render(&self.config.capture);
+        let direction = self.capture_direction(&self.config.capture);
+        let devices_ready = !self.devices.is_empty();
         theme::card().show(ui, |ui| {
             ui.set_width(ui.available_width());
             theme::section(ui, "设备");
@@ -589,6 +740,7 @@ impl App {
                     &mut self.config.capture,
                     &self.devices,
                     DeviceScope::All,
+                    self.default_mic.as_deref(),
                 );
             });
             if !self.config.capture.is_empty() && !self.device_exists(&self.config.capture) {
@@ -606,6 +758,7 @@ impl App {
                     &mut self.config.render,
                     &self.devices,
                     DeviceScope::RenderOnly,
+                    None,
                 );
             });
             if !self.config.render.is_empty() && !self.device_available(&self.config.render) {
@@ -621,10 +774,15 @@ impl App {
                     self.refresh_devices();
                 }
                 if ui
-                    .add_enabled(!busy, egui::Button::new("设备自检"))
+                    .add_enabled(!busy && devices_ready, egui::Button::new("设备自检"))
+                    .on_disabled_hover_text(if devices_ready {
+                        "自检进行中，稍等"
+                    } else {
+                        "设备列表加载中，稍后再试"
+                    })
                     .clicked()
                 {
-                    self.run_loopback();
+                    self.run_selfcheck();
                 }
                 if ui.add_enabled(!busy, egui::Button::new("试音")).clicked() {
                     self.run_tone();
@@ -637,9 +795,17 @@ impl App {
                         .color(theme::AMBER),
                 );
             }
-            if !loopback && !self.config.capture.is_empty() {
+            // 方向未知（设备列表未就绪或名字对不上）时不显示这条判断。
+            if direction == Some(false) && !self.config.capture.is_empty() {
                 ui.label(
                     RichText::new("当前输入是录音设备，抓的是麦克风本身。")
+                        .size(11.0)
+                        .color(theme::TEXT_DIM),
+                );
+            }
+            if direction == Some(true) && !self.config.capture.is_empty() {
+                ui.label(
+                    RichText::new("当前输入是播放设备，抓的是它正在播放的声音。")
                         .size(11.0)
                         .color(theme::TEXT_DIM),
                 );
@@ -658,6 +824,7 @@ impl App {
             theme::section(ui, "人格");
             egui::ComboBox::from_id_salt("persona")
                 .width(ui.available_width() - 8.0)
+                .wrap_mode(egui::TextWrapMode::Truncate)
                 .selected_text(RichText::new(current_name).size(12.5))
                 .show_ui(ui, |ui| {
                     for preset in PRESETS {
@@ -685,7 +852,8 @@ impl App {
             let editor = ui.add(
                 egui::TextEdit::multiline(&mut self.config.instructions)
                     .desired_rows(5)
-                    .desired_width(f32::INFINITY),
+                    .desired_width(f32::INFINITY)
+                    .hint_text("描述 AI 的性格、说话方式与边界"),
             );
             if editor.changed()
                 && let Some(index) = self.config.persona_index()
@@ -694,12 +862,17 @@ impl App {
             }
 
             ui.horizontal(|ui| {
-                if ui.button("新建").clicked() {
+                if ui
+                    .button("新建")
+                    .on_hover_text("把当前提示词另存为一个人格")
+                    .clicked()
+                {
                     self.persona_dialog = Some(PersonaDialog::New(String::new()));
                 }
                 let editable = self.config.persona_index().is_some();
                 if ui
                     .add_enabled(editable, egui::Button::new("重命名"))
+                    .on_disabled_hover_text("内置人格不能重命名，先「新建」一个")
                     .clicked()
                 {
                     let name = self.config.persona_name().to_owned();
@@ -707,15 +880,40 @@ impl App {
                 }
                 if ui
                     .add_enabled(editable, egui::Button::new("删除"))
+                    .on_disabled_hover_text("内置人格不能删除")
                     .clicked()
+                    && let Some(index) = self.config.persona_index()
                 {
-                    if let Some(index) = self.config.persona_index() {
-                        self.config.personas.remove(index);
-                        self.config.preset = PRESETS[0].key.to_owned();
-                        self.config.instructions = PRESETS[0].text.to_owned();
-                    }
+                    self.persona_delete = Some(self.config.personas[index].id.clone());
                 }
             });
+            if let Some(id) = self.persona_delete.clone() {
+                let name = self
+                    .config
+                    .personas
+                    .iter()
+                    .find(|persona| persona.id == id)
+                    .map_or("该人格", |persona| persona.name.as_str())
+                    .to_owned();
+                widgets::notice(
+                    ui,
+                    &format!("确定删除人格「{name}」？删除后无法恢复。"),
+                    theme::AMBER,
+                );
+                ui.horizontal(|ui| {
+                    if ui.button("确认删除").clicked() {
+                        if let Some(index) = self.config.personas.iter().position(|p| p.id == id) {
+                            self.config.personas.remove(index);
+                        }
+                        self.config.preset = PRESETS[0].key.to_owned();
+                        self.config.instructions = PRESETS[0].text.to_owned();
+                        self.persona_delete = None;
+                    }
+                    if ui.button("取消").clicked() {
+                        self.persona_delete = None;
+                    }
+                });
+            }
             self.persona_dialog_row(ui);
 
             // 内置人格被改动时提示保存成自己的人设。
@@ -894,7 +1092,10 @@ impl App {
                         self.notify("已复制对话", theme::GREEN);
                     }
                 }
-                if ui.button("清空").clicked()
+                if ui
+                    .button("清空")
+                    .on_hover_text("清空当前会话的对话记录，不影响设置")
+                    .clicked()
                     && let Some(engine) = self.engine.as_mut()
                 {
                     engine.clear_messages();
@@ -938,12 +1139,29 @@ impl App {
                 if ui.button("使用服务端默认音色").clicked() {
                     selected = Some(String::new());
                 }
+                let current = if self.config.voice.is_empty() {
+                    "服务端默认音色".to_owned()
+                } else {
+                    format!(
+                        "{}（{}）",
+                        voices::label_of(&self.config.voice),
+                        self.config.voice
+                    )
+                };
+                ui.label(
+                    RichText::new(format!("当前使用：{current}"))
+                        .size(11.5)
+                        .color(theme::TEXT_DIM),
+                );
                 ui.separator();
 
                 let needle = search.to_lowercase();
+                let list_height = (ui.available_height() - 40.0).clamp(120.0, 460.0);
+                let mut shown = 0usize;
                 egui::ScrollArea::vertical()
+                    .id_salt("voice_list_scroll")
                     .auto_shrink([false, false])
-                    .max_height(380.0)
+                    .max_height(list_height)
                     .show(ui, |ui| {
                         for voice in voices::VOICES {
                             let starred = favorites.iter().any(|id| id == voice.id);
@@ -953,6 +1171,7 @@ impl App {
                             if !needle.is_empty() && !voice.haystack().contains(&needle) {
                                 continue;
                             }
+                            shown += 1;
                             ui.horizontal(|ui| {
                                 let star = if starred { "★" } else { "☆" };
                                 if ui
@@ -982,6 +1201,16 @@ impl App {
                                         .color(theme::TEXT_DIM),
                                 );
                             });
+                        }
+                        if shown == 0 {
+                            ui.add_space(6.0);
+                            ui.label(
+                                RichText::new(
+                                    "没有匹配的音色：换个关键词，或取消勾选「只看收藏」。",
+                                )
+                                .size(12.0)
+                                .color(theme::TEXT_DIM),
+                            );
                         }
                     });
             });
@@ -1013,9 +1242,18 @@ impl App {
             });
         });
         egui::ScrollArea::vertical()
+            .id_salt("logs_scroll")
             .auto_shrink([false, false])
             .stick_to_bottom(true)
             .show(ui, |ui| {
+                if lines.is_empty() {
+                    ui.label(
+                        RichText::new("开始对话后，这里会显示连接、音频与错误信息。")
+                            .size(11.5)
+                            .color(theme::TEXT_DIM),
+                    );
+                    return;
+                }
                 for line in &lines {
                     ui.label(
                         RichText::new(format!("{}  {}", line.time, line.text))
@@ -1121,18 +1359,53 @@ fn device_combo(
     current: &mut String,
     devices: &[DeviceInfo],
     scope: DeviceScope,
+    default_mic: Option<&str>,
 ) {
     let label = if current.is_empty() {
         "系统默认设备".to_owned()
     } else {
         current.clone()
     };
-    egui::ComboBox::from_id_salt(id)
+    let hover = if current.is_empty() {
+        "当前跟随 Windows 默认设备".to_owned()
+    } else {
+        current.clone()
+    };
+    let combo = egui::ComboBox::from_id_salt(id)
         .width(ui.available_width() - 4.0)
         .height(320.0)
-        .selected_text(RichText::new(label).size(12.5))
+        .wrap_mode(egui::TextWrapMode::Truncate)
+        .selected_text(RichText::new(label).size(12.5));
+    combo
         .show_ui(ui, |ui| {
-            ui.selectable_value(current, String::new(), "系统默认设备（跟随 Windows）");
+            let default_label = match scope {
+                DeviceScope::All => "系统默认播放设备（回环）",
+                DeviceScope::RenderOnly => "系统默认输出设备",
+            };
+            ui.selectable_value(current, String::new(), default_label);
+            if scope == DeviceScope::All {
+                match default_mic {
+                    Some(mic) => {
+                        if ui
+                            .selectable_label(current.as_str() == mic, "系统默认录音设备")
+                            .clicked()
+                        {
+                            *current = mic.to_owned();
+                        }
+                    }
+                    None => {
+                        ui.add_enabled(
+                            false,
+                            egui::Button::new(
+                                RichText::new("系统默认录音设备（读取中…）")
+                                    .size(12.0)
+                                    .color(theme::TEXT_DIM),
+                            )
+                            .frame(false),
+                        );
+                    }
+                }
+            }
 
             let renders: Vec<&DeviceInfo> =
                 devices.iter().filter(|device| device.is_render).collect();
@@ -1176,12 +1449,14 @@ fn device_combo(
 
             if devices.is_empty() {
                 ui.label(
-                    RichText::new("没有找到可用设备")
+                    RichText::new("没有找到可用设备，插好耳机或虚拟声卡后点「刷新」")
                         .size(12.0)
                         .color(theme::TEXT_DIM),
                 );
             }
-        });
+        })
+        .response
+        .on_hover_text(hover);
 }
 
 fn model_label(id: &str) -> &str {

@@ -2,6 +2,7 @@
 name = "aivox"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.95"
 description = "Desktop client bridging Qwen-Audio-Live realtime sessions into a voice channel"
 license = "MIT"
 readme = "README.md"

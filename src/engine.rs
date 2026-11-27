@@ -125,6 +125,15 @@ impl Logger {
     pub fn lines(&self) -> Vec<LogLine> {
         lock(&self.lines).iter().cloned().collect()
     }
+
+    /// 测试用：不落盘的日志。
+    #[cfg(test)]
+    pub fn silent() -> Self {
+        Self {
+            lines: Mutex::new(VecDeque::new()),
+            file: Mutex::new(None),
+        }
+    }
 }
 
 impl Default for Logger {
@@ -201,7 +210,7 @@ impl Engine {
                 api_key: config.api_key.clone(),
                 model: config.model.clone(),
                 voice: config.effective_voice().map(str::to_owned),
-                instructions: config.instructions.clone(),
+                instructions: config::with_speech_rule(&config.instructions),
                 silence_ms: config.silence_ms,
             },
             event_sender,
@@ -294,11 +303,14 @@ impl Engine {
                 return;
             }
         }
-        if let Some(capture) = &self.capture
-            && let Some(error) = capture.take_error()
-        {
-            self.logger.log(format!("采集中断: {error}"));
-            *lock(&self.phase) = Phase::Failed(format!("采集中断: {error}"));
+        if let Some(capture) = &self.capture {
+            if let Some(error) = capture.take_error() {
+                self.logger.log(format!("采集中断: {error}"));
+                *lock(&self.phase) = Phase::Failed(format!("采集中断: {error}"));
+            } else if !capture.is_alive() {
+                self.logger.log("采集线程已退出");
+                *lock(&self.phase) = Phase::Failed("采集线程已退出".into());
+            }
         }
     }
 
@@ -326,8 +338,10 @@ impl Engine {
 
         self.telemetry.clear_ai_audio();
         self.logger.log(format!(
-            "已停止，服务端计费 {:.1} 秒",
-            self.telemetry.usage()
+            "已停止，服务端计费 {:.1} 秒，上行丢弃 {} 帧，播放丢弃 {} 采样",
+            self.telemetry.usage(),
+            self.telemetry.uplink_drops(),
+            self.telemetry.downlink_drops()
         ));
         *lock(&self.phase) = Phase::Idle;
     }
@@ -355,21 +369,31 @@ struct PumpHandles {
 
 fn pump(handles: PumpHandles) {
     let mut open: Option<(Speaker, usize)> = None;
+    let dead = crossbeam_channel::never::<AudioFrame>();
+    let mut frames_dead = false;
     loop {
         if handles.stop.load(Ordering::Relaxed) {
             return;
         }
+        let frames = if frames_dead { &dead } else { &handles.frames };
         crossbeam_channel::select! {
-            recv(handles.frames) -> message => match message {
+            recv(frames) -> message => match message {
                 Ok(frame) => {
                     // 防回声：AI 正在播放时上行送静音。
-                    if handles.gate && handles.telemetry.is_ai_speaking() {
-                        handles.sender.send(vec![0u8; frame.pcm16.len()]);
+                    let sent = if handles.gate && handles.telemetry.is_ai_speaking() {
+                        handles.sender.send(vec![0u8; frame.pcm16.len()])
                     } else {
-                        handles.sender.send(frame.pcm16);
+                        handles.sender.send(frame.pcm16)
+                    };
+                    if !sent {
+                        handles.telemetry.note_uplink_drop();
                     }
                 }
-                Err(_) => return,
+                Err(_) => {
+                    // 采集断了也要继续转发会话事件，否则字幕与播放会一起停。
+                    handles.logger.log("采集通道已断开，不再上行音频");
+                    frames_dead = true;
+                }
             },
             recv(handles.events) -> message => match message {
                 Ok(event) => handle(&handles, event, &mut open),
@@ -386,14 +410,29 @@ fn handle(handles: &PumpHandles, event: Event, open: &mut Option<(Speaker, usize
             handles.logger.log("会话就绪");
         }
         Event::Audio(samples) => {
-            let duration = u64::from(downlink_ms(samples.len()));
+            // 播放缓冲里还没放出去的部分也算在「正在说话」里，否则闸门会提前放开。
+            let buffered = u64::from(handles.render_state.buffered_ms());
+            let duration = u64::from(downlink_ms(samples.len())) + buffered;
             handles.telemetry.mark_ai_audio(duration, handles.tail_ms);
-            handles.render_state.push(&samples);
+            let dropped = handles.render_state.push(&samples);
+            if dropped > 0 {
+                handles.telemetry.note_downlink_drop(dropped);
+            }
         }
         Event::UserText(delta) => append(&handles.messages, open, Speaker::Peer, &delta),
         Event::AiText(delta) => append(&handles.messages, open, Speaker::Assistant, &delta),
         Event::Usage(seconds) => handles.telemetry.set_usage(seconds),
-        Event::Error(message) => handles.logger.log(format!("服务端错误: {message}")),
+        Event::Error(message) => {
+            // 会话在线时的报错只记录；若还没就绪则视为终态。
+            handles.logger.log(format!("服务端错误: {message}"));
+            if matches!(*lock(&handles.phase), Phase::Starting) {
+                *lock(&handles.phase) = Phase::Failed(message);
+            }
+        }
+        Event::Failed(message) => {
+            handles.logger.log(format!("连接失败: {message}"));
+            *lock(&handles.phase) = Phase::Failed(message);
+        }
         Event::Closed(reason) => {
             handles.logger.log(reason);
             if !matches!(*lock(&handles.phase), Phase::Stopping) {
@@ -448,6 +487,53 @@ fn device_label(name: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_handles(tail_ms: u64) -> PumpHandles {
+        let (_frames_tx, frames) = crossbeam_channel::bounded(1);
+        let (_events_tx, events) = unbounded();
+        PumpHandles {
+            stop: Arc::new(AtomicBool::new(false)),
+            frames,
+            events,
+            sender: live::AudioSender::detached(),
+            render_state: Arc::new(RenderState::new(1.0)),
+            phase: Arc::new(Mutex::new(Phase::Starting)),
+            messages: Arc::new(Mutex::new(Vec::new())),
+            logger: Arc::new(Logger::silent()),
+            telemetry: Arc::new(Telemetry::new()),
+            gate: false,
+            tail_ms,
+        }
+    }
+
+    #[test]
+    fn failed_event_sets_phase_failed() {
+        let handles = test_handles(300);
+        handle(&handles, Event::Failed("握手被拒".into()), &mut None);
+        assert!(matches!(
+            *lock(&handles.phase),
+            Phase::Failed(ref message) if message.contains("握手被拒")
+        ));
+    }
+
+    #[test]
+    fn error_while_starting_sets_phase_failed() {
+        let handles = test_handles(300);
+        handle(&handles, Event::Error("配置被拒绝".into()), &mut None);
+        assert!(matches!(*lock(&handles.phase), Phase::Failed(_)));
+    }
+
+    #[test]
+    fn gate_counts_buffered_audio() {
+        let handles = test_handles(0);
+        let buffered = (crate::audio::DOWNLINK_RATE / 2) as usize;
+        let _ = handles.render_state.push(&vec![0.0; buffered]);
+        assert!(handles.render_state.buffered_ms() > 0);
+
+        // 本批音频只有 0 毫秒，但缓冲里还有半秒没放出去，闸门必须继续闭着。
+        handle(&handles, Event::Audio(Vec::new()), &mut None);
+        assert!(handles.telemetry.is_ai_speaking());
+    }
 
     #[test]
     fn deltas_of_same_speaker_merge() {

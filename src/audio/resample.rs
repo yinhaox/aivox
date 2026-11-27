@@ -22,6 +22,13 @@ impl Resampler {
         }
     }
 
+    /// 丢弃跨块状态，用于音频流出现断点时重新同步。
+    pub fn reset(&mut self) {
+        self.pos = 0.0;
+        self.prev = 0.0;
+        self.has_prev = false;
+    }
+
     /// 处理一段输入，结果追加到 `out`。
     pub fn process(&mut self, input: &[f32], out: &mut Vec<f32>) {
         if self.passthrough {
@@ -79,6 +86,22 @@ mod tests {
         let mut out = Vec::new();
         resampler.process(&[0.1, 0.2, 0.3], &mut out);
         assert_eq!(out, vec![0.1, 0.2, 0.3]);
+    }
+
+    #[test]
+    fn reset_restarts_phase() {
+        let mut resampler = Resampler::new(48_000, 16_000);
+        let mut out = Vec::new();
+        resampler.process(&[0.5; 96], &mut out);
+        resampler.reset();
+
+        let mut fresh = Resampler::new(48_000, 16_000);
+        let mut expected = Vec::new();
+        fresh.process(&[0.25; 96], &mut expected);
+
+        let mut actual = Vec::new();
+        resampler.process(&[0.25; 96], &mut actual);
+        assert_eq!(actual, expected);
     }
 
     #[test]

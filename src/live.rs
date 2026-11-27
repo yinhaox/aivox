@@ -18,6 +18,9 @@ use crate::config;
 /// 服务名固定写在连接 URL 上，与运行时可选的模型分开。
 const SERVICE_MODEL: &str = "qwen-audio-3.1-live";
 
+/// 单次写入的等待上限，避免服务端不读时会话线程卡死。
+const SEND_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// 建立会话所需的参数。
 pub struct SessionConfig {
     pub endpoint: String,
@@ -29,13 +32,17 @@ pub struct SessionConfig {
 }
 
 /// 会话下行事件。
+#[derive(Debug)]
 pub enum Event {
     Ready,
     Audio(Vec<f32>),
     UserText(String),
     AiText(String),
     Usage(f64),
+    /// 运行期可恢复的错误，会话仍然在线。
     Error(String),
+    /// 连接或握手失败的终态，会话不会再就绪。
+    Failed(String),
     Closed(String),
 }
 
@@ -46,9 +53,21 @@ pub struct AudioSender {
 }
 
 impl AudioSender {
-    /// 送入一帧 PCM16；队列满时丢弃该帧。
-    pub fn send(&self, pcm16: Vec<u8>) {
-        let _ = self.audio.try_send(pcm16);
+    /// 测试用：接收端已关闭的空句柄。
+    #[cfg(test)]
+    pub fn detached() -> Self {
+        let (audio, _receiver) = mpsc::channel(1);
+        Self { audio }
+    }
+
+    /// 送入一帧 PCM16；返回 false 表示队列已满、该帧被丢弃。
+    pub fn send(&self, pcm16: Vec<u8>) -> bool {
+        match self.audio.try_send(pcm16) {
+            Ok(()) => true,
+            Err(mpsc::error::TrySendError::Full(_)) => false,
+            // 会话已结束，不再计入丢弃。
+            Err(mpsc::error::TrySendError::Closed(_)) => true,
+        }
     }
 }
 
@@ -84,7 +103,8 @@ impl Drop for Session {
 
 /// 建立会话；握手在后台线程完成，结果通过 `events` 回传。
 pub fn connect(cfg: SessionConfig, events: Sender<Event>) -> Result<Session> {
-    let (audio, audio_rx) = mpsc::channel::<Vec<u8>>(64);
+    // 上行队列只留 4 帧（80ms）：再多只会换成延迟。
+    let (audio, audio_rx) = mpsc::channel::<Vec<u8>>(4);
     let (stop, stop_rx) = watch::channel(false);
 
     let thread = std::thread::Builder::new()
@@ -97,13 +117,13 @@ pub fn connect(cfg: SessionConfig, events: Sender<Event>) -> Result<Session> {
             {
                 Ok(runtime) => runtime,
                 Err(err) => {
-                    let _ = events.send(Event::Error(format!("创建运行时失败: {err}")));
+                    let _ = events.send(Event::Failed(format!("创建运行时失败: {err}")));
                     return;
                 }
             };
             let result = runtime.block_on(run(cfg, audio_rx, &events, stop_rx));
             if let Err(err) = result {
-                let _ = events.send(Event::Error(err.to_string()));
+                let _ = events.send(Event::Failed(err.to_string()));
             }
         })
         .map_err(|e| anyhow!("启动会话线程失败: {e}"))?;
@@ -136,22 +156,41 @@ async fn run(
     .context("连接失败")?;
     let (mut sink, mut stream) = socket.split();
 
-    sink.send(Message::text(session_update(&cfg).to_string()))
+    if send_text(&mut sink, session_update(&cfg).to_string())
         .await
-        .context("发送会话配置失败")?;
+        .is_err()
+    {
+        return Err(anyhow!("发送会话配置失败"));
+    }
 
-    // 等待 session.updated，期间若服务端返回错误则直接失败。
+    // 等待 session.updated；期间可被取消，服务端报错则直接失败。
     let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
     loop {
-        let message = tokio::time::timeout_at(deadline, stream.next())
-            .await
-            .map_err(|_| anyhow!("等待会话就绪超时"))?
-            .ok_or_else(|| anyhow!("连接在握手阶段关闭"))?;
-        let text = message?.into_text().context("握手消息不是文本")?;
-        match parse(text.as_str()) {
-            Some(Parsed::Updated) => break,
-            Some(Parsed::Failed(message)) => return Err(anyhow!("会话配置被拒绝: {message}")),
-            _ => {}
+        tokio::select! {
+            changed = stop.changed() => {
+                let _ = changed;
+                let _ = events.send(Event::Closed("已取消连接".to_owned()));
+                return Ok(());
+            }
+            next = tokio::time::timeout_at(deadline, stream.next()) => {
+                let message = next
+                    .map_err(|_| anyhow!("等待会话就绪超时"))?
+                    .ok_or_else(|| anyhow!("连接在握手阶段关闭"))?;
+                match message? {
+                    Message::Text(text) => match parse(text.as_str()) {
+                        Some(Parsed::Updated) => break,
+                        Some(Parsed::Failed(message)) => {
+                            return Err(anyhow!("会话配置被拒绝: {message}"));
+                        }
+                        None => {}
+                    },
+                    Message::Ping(payload) => {
+                        let _ = send_message(&mut sink, Message::Pong(payload)).await;
+                    }
+                    Message::Close(_) => return Err(anyhow!("服务端在握手阶段关闭连接")),
+                    _ => {}
+                }
+            }
         }
     }
     let _ = events.send(Event::Ready);
@@ -162,7 +201,7 @@ async fn run(
             changed = stop.changed() => {
                 if changed.is_ok() {
                     let close = json!({"type": "session.close", "event_id": "evt_close"});
-                    let _ = sink.send(Message::text(close.to_string())).await;
+                    let _ = send_text(&mut sink, close.to_string()).await;
                     let _ = tokio::time::timeout(Duration::from_millis(500), sink.close()).await;
                 }
                 let _ = events.send(Event::Closed("会话已结束".to_owned()));
@@ -177,7 +216,7 @@ async fn run(
                     "type": "session.input_audio.append",
                     "audio": STANDARD.encode(pcm16),
                 });
-                sink.send(Message::text(payload.to_string()))
+                send_text(&mut sink, payload.to_string())
                     .await
                     .context("发送音频失败")?;
             }
@@ -195,7 +234,7 @@ async fn run(
                         }
                     }
                     Message::Ping(payload) => {
-                        let _ = sink.send(Message::Pong(payload)).await;
+                        let _ = send_message(&mut sink, Message::Pong(payload)).await;
                     }
                     Message::Close(_) => {
                         let _ = events.send(Event::Closed("服务端关闭连接".to_owned()));
@@ -208,10 +247,51 @@ async fn run(
     }
 }
 
-/// 把服务模型写进查询串。
+/// 带上限地写出一条文本帧。
+async fn send_text<S>(sink: &mut S, text: String) -> Result<()>
+where
+    S: futures_util::Sink<Message, Error = tokio_tungstenite::tungstenite::Error> + Unpin,
+{
+    tokio::time::timeout(SEND_TIMEOUT, sink.send(Message::text(text)))
+        .await
+        .map_err(|_| anyhow!("发送超时，连接可能已失效"))?
+        .context("发送失败")
+}
+
+/// 心跳回复；失败不影响主循环。
+async fn send_message<S>(sink: &mut S, message: Message) -> Result<()>
+where
+    S: futures_util::Sink<Message, Error = tokio_tungstenite::tungstenite::Error> + Unpin,
+{
+    let _ = tokio::time::timeout(SEND_TIMEOUT, sink.send(message)).await;
+    Ok(())
+}
+
+/// 把服务模型写进查询串；已有的 `model=` 参数会被替换，其余参数保留。
 fn with_service_model(endpoint: &str) -> String {
-    let separator = if endpoint.contains('?') { '&' } else { '?' };
-    format!("{endpoint}{separator}model={SERVICE_MODEL}")
+    let Ok(uri) = endpoint.parse::<tokio_tungstenite::tungstenite::http::Uri>() else {
+        return format!("{endpoint}?model={SERVICE_MODEL}");
+    };
+    let mut pairs: Vec<String> = uri
+        .query()
+        .map(|query| {
+            query
+                .split('&')
+                .filter(|pair| !pair.is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    pairs.retain(|pair| !pair.to_ascii_lowercase().starts_with("model="));
+    pairs.insert(0, format!("model={SERVICE_MODEL}"));
+    let scheme = uri.scheme_str().unwrap_or("wss");
+    let authority = uri.authority().map_or("", |authority| authority.as_str());
+    let path = if uri.path().is_empty() {
+        "/"
+    } else {
+        uri.path()
+    };
+    format!("{scheme}://{authority}{path}?{}", pairs.join("&"))
 }
 
 /// 构造首次会话配置。
@@ -352,7 +432,15 @@ mod tests {
         );
         assert_eq!(
             with_service_model("wss://host/path?a=1"),
-            "wss://host/path?a=1&model=qwen-audio-3.1-live"
+            "wss://host/path?model=qwen-audio-3.1-live&a=1"
+        );
+    }
+
+    #[test]
+    fn existing_model_parameter_is_replaced() {
+        assert_eq!(
+            with_service_model("wss://host/path?model=old&a=1&MODEL=other"),
+            "wss://host/path?model=qwen-audio-3.1-live&a=1"
         );
     }
 
@@ -366,6 +454,60 @@ mod tests {
 
         let error = decode(r#"{"type":"error","error":{"message":"bad voice"}}"#);
         assert!(matches!(error, Some(Event::Error(text)) if text == "bad voice"));
+    }
+
+    #[test]
+    fn handshake_rejection_emits_failed_event() {
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("绑定本地端口");
+        let addr = listener.local_addr().expect("取本地地址");
+
+        let server = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("创建服务端运行时");
+            runtime.block_on(async move {
+                let listener = tokio::net::TcpListener::from_std(listener).expect("接管监听");
+                let (stream, _) = listener.accept().await.expect("接受连接");
+                let mut socket = tokio_tungstenite::accept_async(stream)
+                    .await
+                    .expect("完成握手");
+                // 收到 session.update 后直接回错误。
+                let _ = socket.next().await;
+                let _ = socket
+                    .send(Message::text(
+                        r#"{"type":"error","error":{"message":"bad voice"}}"#,
+                    ))
+                    .await;
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            });
+        });
+
+        let (events, receiver) = crossbeam_channel::unbounded();
+        let session = connect(
+            SessionConfig {
+                endpoint: format!("ws://{addr}/api-ws/v1/realtime"),
+                api_key: "key".into(),
+                model: "qwen-audio-3.1-realtime-flash".into(),
+                voice: None,
+                instructions: "你好".into(),
+                silence_ms: 600,
+            },
+            events,
+        )
+        .expect("发起连接");
+
+        let event = receiver
+            .recv_timeout(Duration::from_secs(10))
+            .expect("握手失败应产生终态事件");
+        assert!(
+            matches!(&event, Event::Failed(message) if message.contains("bad voice")),
+            "期望 Failed，实际 {event:?}"
+        );
+        drop(session);
+        let _ = server.join();
     }
 
     #[test]

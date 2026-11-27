@@ -13,6 +13,7 @@ pub fn transcript(ui: &mut egui::Ui, messages: &[Message]) {
         return;
     }
     egui::ScrollArea::vertical()
+        .id_salt("transcript_scroll")
         .auto_shrink([false, false])
         .stick_to_bottom(true)
         .show(ui, |ui| {
@@ -53,21 +54,27 @@ fn bubble(ui: &mut egui::Ui, message: &Message) {
 
 fn empty_state(ui: &mut egui::Ui) {
     ui.vertical_centered(|ui| {
-        ui.add_space(ui.available_height() * 0.26);
+        ui.add_space(ui.available_height() * 0.22);
         ui.label(
             RichText::new("还没有对话")
                 .size(18.0)
                 .color(theme::TEXT_DIM),
         );
-        ui.add_space(8.0);
+        ui.add_space(10.0);
         ui.label(
-            RichText::new("填好 API Key，选好输入与输出设备，点右上角「开始对话」。")
+            RichText::new("填好右侧的 API Key，选好输入与输出设备，点右上角「开始对话」。")
                 .size(13.0)
                 .color(theme::TEXT_DIM),
         );
         ui.add_space(4.0);
         ui.label(
-            RichText::new("双方说的话会实时出现在这里。")
+            RichText::new("输入是 AI 听到的声音，输出是 AI 说话送去的虚拟麦克风。")
+                .size(13.0)
+                .color(theme::TEXT_DIM),
+        );
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new("连接成功后，双方说的话会实时出现在这里。")
                 .size(13.0)
                 .color(theme::TEXT_DIM),
         );
