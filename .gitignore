@@ -1,0 +1,12 @@
+/target/
+*.exe
+*.pdb
+*.log
+.env
+.agents/
+.claude/
+skills-lock.json
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini
