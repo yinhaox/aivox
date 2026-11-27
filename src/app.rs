@@ -53,6 +53,8 @@ pub struct App {
     save_at: Option<Instant>,
     up_level: f32,
     down_level: f32,
+    silent_since: Option<Instant>,
+    silence_warned: bool,
 }
 
 impl App {
@@ -81,6 +83,8 @@ impl App {
             save_at: None,
             up_level: 0.0,
             down_level: 0.0,
+            silent_since: None,
+            silence_warned: false,
         };
         app.refresh_devices();
         #[cfg(debug_assertions)]
@@ -98,7 +102,7 @@ impl App {
     fn device_available(&self, name: &str) -> bool {
         self.devices
             .iter()
-            .any(|device| device.is_render && device.name == name)
+            .any(|device| device.is_render && device.name.eq_ignore_ascii_case(name))
     }
 
     /// 输入源是不是播放设备（回环）；空表示跟随系统默认播放设备。
@@ -108,13 +112,31 @@ impl App {
         }
         self.devices
             .iter()
-            .find(|device| device.name == name)
+            .find(|device| device.name.eq_ignore_ascii_case(name))
             .is_none_or(|device| device.is_render)
     }
 
     /// 设备名是否出现在任一类端点列表里。
     fn device_exists(&self, name: &str) -> bool {
-        self.devices.iter().any(|device| device.name == name)
+        self.devices
+            .iter()
+            .any(|device| device.name.eq_ignore_ascii_case(name))
+    }
+
+    /// 把配置里的设备名统一成枚举到的官方写法。
+    fn normalize_devices(&mut self) {
+        for slot in [&mut self.config.capture, &mut self.config.render] {
+            if slot.trim().is_empty() {
+                continue;
+            }
+            if let Some(device) = self
+                .devices
+                .iter()
+                .find(|device| device.name.eq_ignore_ascii_case(slot))
+            {
+                *slot = device.name.clone();
+            }
+        }
     }
 
     /// 首次拿到设备列表时，用虚拟声卡补上空的设备选择。
@@ -216,6 +238,7 @@ impl App {
                     self.devices = list;
                     self.devices_rx = None;
                     self.suggest_devices();
+                    self.normalize_devices();
                 }
                 Ok(Err(err)) => {
                     self.devices_rx = None;
@@ -253,13 +276,34 @@ impl App {
         if let Some(engine) = &self.engine {
             engine.poll_health();
             let telemetry = engine.telemetry();
-            self.up_level = (self.up_level * 0.80).max(telemetry.up_peak());
+            let up_peak = telemetry.up_peak();
+            self.up_level = (self.up_level * 0.80).max(up_peak);
             self.down_level = (self.down_level * 0.80).max(telemetry.down_peak());
-        } else if let Some(engine) = &self.engine {
-            let _ = engine;
+
+            // 连续静音时提示检查输入设备与虚拟声卡路由。
+            if up_peak > 0.002 {
+                self.silent_since = Some(Instant::now());
+                self.silence_warned = false;
+            } else if self.silent_since.is_none() {
+                self.silent_since = Some(Instant::now());
+            }
+            if !self.silence_warned
+                && engine.phase() == Phase::Live
+                && self
+                    .silent_since
+                    .is_some_and(|since| since.elapsed() > Duration::from_secs(8))
+            {
+                self.silence_warned = true;
+                self.notify(
+                    "输入已经 8 秒没有声音，检查输入设备与虚拟声卡总线是否静音",
+                    theme::AMBER,
+                );
+            }
         } else {
             self.up_level *= 0.80;
             self.down_level *= 0.80;
+            self.silent_since = None;
+            self.silence_warned = false;
         }
 
         let snapshot = serde_json::to_string(&self.config).unwrap_or_default();
@@ -1085,6 +1129,7 @@ fn device_combo(
     };
     egui::ComboBox::from_id_salt(id)
         .width(ui.available_width() - 4.0)
+        .height(320.0)
         .selected_text(RichText::new(label).size(12.5))
         .show_ui(ui, |ui| {
             ui.selectable_value(current, String::new(), "系统默认设备（跟随 Windows）");
